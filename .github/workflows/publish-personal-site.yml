@@ -1,0 +1,99 @@
+name: Publish personal site
+
+on:
+  schedule:
+    - cron: '17 1 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [index.html, raccoon.png, .nojekyll]
+
+concurrency:
+  group: personal-site-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Refresh public contribution graph
+        run: |
+          mkdir -p _site
+          cp index.html raccoon.png .nojekyll _site/
+          python3 - <<'PY'
+          from datetime import datetime, timedelta, timezone, date
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          import re
+
+          class Calendar(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.days = {}
+
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  if tag != "td" or "ContributionCalendar-day" not in a.get("class", "").split():
+                      return
+                  level = a.get("data-level")
+                  if a.get("data-date") and level in ("0", "1", "2", "3", "4"):
+                      self.days[date.fromisoformat(a["data-date"])] = int(level)
+
+          origin = "https://github.com/users/lautsinglim/contributions"
+          req = Request(origin, headers={"Accept": "text/html", "User-Agent": "Lim67 GitHub Pages"})
+          with urlopen(req, timeout=20) as response:
+              if response.geturl() != origin:
+                  raise SystemExit("Unexpected calendar URL")
+              content = response.read(1_000_001)
+          if len(content) > 1_000_000:
+              raise SystemExit("Unexpected calendar response size")
+          calendar = Calendar()
+          calendar.feed(content.decode("utf-8"))
+          days = calendar.days
+          if not 350 <= len(days) <= 375:
+              raise SystemExit("Invalid contribution calendar; keeping the previous deployment")
+          first, last = min(days), max(days)
+          if (last - first).days != len(days) - 1 or abs((datetime.now(timezone.utc).date() - last).days) > 1:
+              raise SystemExit("Incomplete or stale calendar; keeping the previous deployment")
+          start = first - timedelta(days=(first.weekday() + 1) % 7)
+          width = ((last - start).days // 7 + 1) * 10 - 2
+          palette = ("#b3d7ed", "#86bded", "#589cda", "#3b7fbe", "#1b5b9e")
+          cells = []
+          for when, level in sorted(days.items()):
+              x, y = divmod((when - start).days, 7)
+              cells.append(f'<rect x="{x*10}" y="{y*10}" width="8" height="8" rx="1.6" fill="{palette[level]}"/>')
+
+          target = Path("_site/index.html")
+          doc = target.read_text(encoding="utf-8")
+          match = re.search(r'<svg class="heat-map"[^>]*>.*?</svg>', doc, flags=re.S)
+          if not match or len(re.findall(r'<svg class="heat-map"', doc)) != 1:
+              raise SystemExit("Heatmap markup not found")
+          svg = f'<svg class="heat-map" viewBox="0 0 {width} 68" role="img" aria-label="截至 {last} 的近一年 GitHub 公开贡献热力图。蓝色越深表示活动越多。">\n' + "".join(cells) + "\n</svg>"
+          doc = doc[:match.start()] + svg + doc[match.end():]
+          doc, n = re.subn(r'<time datetime="\d{4}-\d{2}-\d{2}">\d{4}\.\d{2}\.\d{2}</time>', f'<time datetime="{last}">{last:%Y.%m.%d}</time>', doc)
+          if n != 1:
+              raise SystemExit("Heatmap date markup not found")
+          target.write_text(doc, encoding="utf-8")
+          print(f"Rendered {len(cells)} public calendar days through {last}")
+          PY
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
