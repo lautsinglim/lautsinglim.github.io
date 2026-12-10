@@ -6,7 +6,12 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [index.html, raccoon.png, .nojekyll]
+    paths:
+      - 'index.html'
+      - 'raccoon.png'
+      - '.nojekyll'
+      - 'notes/**'
+      - '.github/workflows/publish-personal-site.yml'
 
 concurrency:
   group: personal-site-pages
@@ -79,6 +84,114 @@ jobs:
               raise SystemExit("Heatmap date markup not found")
           target.write_text(doc, encoding="utf-8")
           print(f"Rendered {len(cells)} public calendar days through {last}")
+          PY
+      - name: Render Markdown notes
+        run: |
+          python3 -m venv "$RUNNER_TEMP/site-markdown"
+          "$RUNNER_TEMP/site-markdown/bin/python" -m pip install --disable-pip-version-check 'markdown-it-py==4.0.0' 'mdurl==0.1.2'
+          "$RUNNER_TEMP/site-markdown/bin/python" - <<'PY'
+          from html import escape
+          from pathlib import Path
+          from shutil import copyfile
+          from urllib.parse import quote, unquote, urlsplit, urlunsplit
+
+          from markdown_it import MarkdownIt
+
+          root = Path("notes")
+          out = Path("_site")
+          dest = out / "notes"
+          dest.mkdir(parents=True, exist_ok=True)
+          md = MarkdownIt("commonmark", {"html": False}).enable(["table", "strikethrough"])
+          style = """
+          *{box-sizing:border-box}
+          html{min-height:100%;background:#c7e9ff}
+          body{margin:0;min-height:100vh;background:linear-gradient(#c7e9ff,#e9f7ff);color:#112a47;font:1.05rem/1.75 system-ui,sans-serif}
+          .wrap{width:min(700px,calc(100% - 36px));margin:auto}
+          nav{display:flex;align-items:center;flex-wrap:wrap;gap:1.35rem;padding:1.2rem 0;border-bottom:1px solid #88b7d8;font-size:.95rem}
+          a{color:#104e80;text-underline-offset:.18em}
+          a:focus-visible{outline:2px solid #104e80;outline-offset:4px}
+          nav a:first-child{font-weight:750}
+          main{padding:2.25rem 0 5rem;overflow-wrap:anywhere}
+          h1{font-size:clamp(2rem,6vw,3.1rem);line-height:1.15;margin:0 0 1.7rem}
+          h2,h3,h4{line-height:1.35}
+          pre,table{display:block;max-width:100%;overflow:auto}
+          pre,code{background:#edf8ff;border-radius:6px}
+          pre{padding:1rem;border:1px solid #a7cce6}
+          code{font-size:.9em;padding:.08em .24em}
+          pre code{padding:0}
+          blockquote{margin-left:0;padding-left:1rem;border-left:3px solid #73a8cf;color:#2d5274}
+          table{border-collapse:collapse}
+          td,th{border:1px solid #a7cce6;padding:.4em .65em}
+          img{max-width:100%;height:auto}
+          .list{list-style:none;padding:0}
+          .list li{border-bottom:1px solid #a7cce6;padding:.65em 0}
+          """
+          def page(title, body, listing=False):
+              current = ' aria-current="page"' if listing else ""
+              return f"""<!doctype html>
+          <html lang="zh-CN"><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <meta name="theme-color" content="#c7e9ff">
+          <link rel="icon" href="/raccoon.png" type="image/png">
+          <title>{escape(title)} · Lim67</title><style>{style}</style>
+          <body><div class="wrap"><nav aria-label="导航"><a href="/">Lim67</a><a href="/notes/"{current}>笔记</a></nav>
+          <main><h1>{escape(title)}</h1>{body}</main></div></body></html>"""
+
+          def rewrite(tokens, parent, sources):
+              for token in tokens:
+                  if token.children:
+                      rewrite(token.children, parent, sources)
+                  if token.type != "link_open":
+                      continue
+                  href = token.attrGet("href")
+                  if not href:
+                      continue
+                  url = urlsplit(href)
+                  relative = Path(unquote(url.path))
+                  if not url.scheme and not url.netloc and not relative.is_absolute() and relative.suffix.lower() == ".md":
+                      target = (parent / relative).resolve()
+                      if target in sources:
+                          token.attrSet("href", urlunsplit(("", "", quote(str(relative.with_suffix(".html"))), url.query, url.fragment)))
+
+          files = sorted(root.rglob("*"), reverse=True)
+          posts = [p for p in files if p.is_file() and not p.is_symlink() and p.suffix.lower() == ".md"
+                   and not any(part.startswith(".") for part in p.relative_to(root).parts)]
+          sources = {p.resolve() for p in posts}
+          entries = []
+          used = set()
+          for post in posts:
+              relative = post.relative_to(root).with_suffix(".html")
+              if relative in used:
+                  raise SystemExit(f"Duplicate note URL: {relative}")
+              used.add(relative)
+              target = dest / "p" / relative
+              tokens = md.parse(post.read_text(encoding="utf-8-sig"))
+              title = post.stem
+              if len(tokens) >= 3 and tokens[0].type == "heading_open" and tokens[0].tag == "h1":
+                  title = "".join(t.content for t in tokens[1].children or [] if t.content).strip() or title
+                  tokens = tokens[3:]
+              rewrite(tokens, post.parent, sources)
+              target.parent.mkdir(parents=True, exist_ok=True)
+              target.write_text(page(title, '<article>' + md.renderer.render(tokens, md.options, {}) + '</article>'), encoding="utf-8")
+              entries.append(f'<li><a href="p/{quote(relative.as_posix())}">{escape(title)}</a></li>')
+
+          for asset in files:
+              if (asset.is_file() and not asset.is_symlink() and asset.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif"}
+                      and not any(part.startswith(".") for part in asset.relative_to(root).parts)):
+                  target = dest / "p" / asset.relative_to(root)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  copyfile(asset, target)
+
+          listing = '<ul class="list">' + "".join(entries) + '</ul>' if entries else '<p>还没有笔记。</p>'
+          (dest / "index.html").write_text(page("笔记", listing, listing=True), encoding="utf-8")
+
+          homepage = out / "index.html"
+          html = homepage.read_text(encoding="utf-8")
+          marker = '<div class="actions">'
+          if html.count(marker) != 1:
+              raise SystemExit("Homepage navigation marker was not found exactly once")
+          homepage.write_text(html.replace(marker, marker + '<a class="secondary" href="/notes/">笔记</a>', 1), encoding="utf-8")
+          print(f"Rendered {len(posts)} Markdown notes")
           PY
       - uses: actions/upload-pages-artifact@v4
         with:
